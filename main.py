@@ -4,7 +4,6 @@ import re
 import subprocess
 import time
 import urllib.parse
-import urllib.request
 from seleniumbase import SB
 
 
@@ -76,7 +75,6 @@ def parse_hy2_and_start_singbox(hy2_uri: str, local_port: int = 10808):
 
 
 def get_diamond_balance(sb) -> int:
-    # 匹配右上角 "Saldo: 79" 区域
     selectors = [
         '//*[contains(text(), "Saldo:")]',
         '//*[contains(text(), "Saldo")]/..',
@@ -92,13 +90,119 @@ def get_diamond_balance(sb) -> int:
         except Exception:
             continue
 
-    # 兜底：从页面源码中提取右上角 Saldo 数值
     html = sb.get_page_source()
     match = re.search(r"Saldo:\s*(?:<[^>]+>\s*)*(\d+)", html)
     if match:
         return int(match.group(1))
 
     raise RuntimeError("未能读取到右上角钻石数量")
+
+
+def login_and_open_coins(sb, email: str, password: str):
+    print("[INFO] 正在访问登录页面...")
+    sb.uc_open_with_reconnect("https://nexushost.cloud/login", reconnect_time=4)
+    sb.wait_for_element('input[type="password"]', timeout=20)
+
+    sb.type('input[type="email"], input[name*="email" i]', email)
+    sb.type('input[type="password"]', password)
+
+    sb.click('//button[contains(., "Acessar Plataforma")]', by="xpath")
+    print("[INFO] 已点击登录，等待跳转...")
+
+    for _ in range(20):
+        if "/login" not in sb.get_current_url():
+            break
+        time.sleep(1)
+    else:
+        raise RuntimeError("登录超时或失败，仍停留在登录页面")
+
+    print("[INFO] 登录成功，正在进入钻石任务页面...")
+    sb.open("https://nexushost.cloud/dashboard/coins")
+    sb.wait_for_element('//button[contains(., "Assistir Anúncio")]', by="xpath", timeout=20)
+    time.sleep(2)
+
+
+def run_browser_session(email: str, password: str, local_proxy_port: int, start_round: int, total_rounds: int):
+    chrome_args = ",".join([
+        "--disable-dev-shm-usage",
+        "--no-sandbox",
+        "--disable-gpu",
+        "--disable-software-rasterizer",
+        "--mute-audio",
+        "--disable-extensions",
+        "--js-flags=--max-old-space-size=512",
+    ])
+
+    with SB(
+        uc=True,
+        headless=True,
+        xvfb=True,
+        proxy=f"socks5://127.0.0.1:{local_proxy_port}",
+        chromium_arg=chrome_args,
+        page_load_strategy="eager",
+    ) as sb:
+        login_and_open_coins(sb, email, password)
+        current_diamonds = get_diamond_balance(sb)
+        print(f"[INFO] 当前钻石数量: {current_diamonds}")
+
+        completed = start_round - 1
+        btn_xpath = '//button[contains(., "Assistir Anúncio")]'
+
+        for round_idx in range(start_round, total_rounds + 1):
+            print(f"\n--- 第 {round_idx}/{total_rounds} 轮看广告 ---")
+
+            try:
+                sb.wait_for_element(btn_xpath, by="xpath", timeout=15)
+            except Exception:
+                print("[WARN] 未找到看广告按钮（可能今日次数已达上限或处于冷却中），停止运行。")
+                return completed, True
+
+            main_window = sb.driver.current_window_handle
+            before_diamonds = get_diamond_balance(sb)
+
+            # 使用 JS 触发点击，避免遮罩层拦截或同步阻塞
+            btn = sb.find_element(btn_xpath, by="xpath")
+            sb.execute_script("arguments[0].click();", btn)
+            print(f"[INFO] 已点击看广告按钮，当前钻石: {before_diamonds}，等待 21 秒...")
+
+            # 分段等待并及时清理弹出的重负载广告窗口，防止内存占用过高崩溃
+            for sec in range(21):
+                time.sleep(1)
+                if sec in (3, 10, 20):
+                    try:
+                        handles = sb.driver.window_handles
+                        if len(handles) > 1:
+                            for h in handles:
+                                if h != main_window:
+                                    sb.driver.switch_to.window(h)
+                                    sb.driver.close()
+                            sb.driver.switch_to.window(main_window)
+                    except Exception:
+                        pass
+
+            after_diamonds = get_diamond_balance(sb)
+            if after_diamonds <= before_diamonds:
+                time.sleep(3)
+                after_diamonds = get_diamond_balance(sb)
+
+            if after_diamonds <= before_diamonds:
+                print("[INFO] 页面数值未自动刷新，尝试刷新页面验证...")
+                sb.refresh()
+                sb.wait_for_element(btn_xpath, by="xpath", timeout=15)
+                time.sleep(2)
+                after_diamonds = get_diamond_balance(sb)
+
+            if after_diamonds > before_diamonds:
+                gained = after_diamonds - before_diamonds
+                completed = round_idx
+                print(f"[SUCCESS] 钻石验证成功！({before_diamonds} -> {after_diamonds}, +{gained})")
+            else:
+                print(f"[ERROR] 钻石未增加 (仍为 {after_diamonds})，终止后续轮次。")
+                return completed, True
+
+            time.sleep(2)
+
+        return completed, True
 
 
 def main():
@@ -112,98 +216,29 @@ def main():
     local_proxy_port = 10808
     sb_proc = parse_hy2_and_start_singbox(hy2_uri, local_proxy_port)
 
+    total_rounds = 20
+    completed = 0
+    max_restarts = 3
+
     try:
-        with SB(
-            uc=True,
-            headless=True,
-            xvfb=True,
-            proxy=f"socks5://127.0.0.1:{local_proxy_port}",
-        ) as sb:
-            print("[INFO] 正在访问登录页面...")
-            sb.uc_open_with_reconnect("https://nexushost.cloud/login", reconnect_time=4)
-            sb.wait_for_element('input[type="password"]', timeout=20)
-
-            # 填写邮箱和密码
-            sb.type('input[type="email"], input[name*="email" i]', email)
-            sb.type('input[type="password"]', password)
-
-            # 点击 Acessar Plataforma 登录
-            sb.click('//button[contains(., "Acessar Plataforma")]', by="xpath")
-            print("[INFO] 已点击登录，等待跳转...")
-
-            # 等待离开登录页
-            for _ in range(20):
-                if "/login" not in sb.get_current_url():
+        for attempt in range(1, max_restarts + 1):
+            try:
+                completed, finished = run_browser_session(
+                    email=email,
+                    password=password,
+                    local_proxy_port=local_proxy_port,
+                    start_round=completed + 1,
+                    total_rounds=total_rounds,
+                )
+                if finished:
                     break
-                time.sleep(1)
-            else:
-                raise RuntimeError("登录超时或失败，仍停留在登录页面")
+            except Exception as e:
+                print(f"[WARN] 浏览器会话异常中断 (第 {attempt}/{max_restarts} 次尝试): {e}")
+                if attempt == max_restarts:
+                    raise
+                time.sleep(3)
 
-            print("[INFO] 登录成功，正在进入钻石任务页面...")
-            sb.open("https://nexushost.cloud/dashboard/coins")
-            sb.wait_for_element('//button[contains(., "Assistir Anúncio")]', by="xpath", timeout=20)
-            time.sleep(2)
-
-            current_diamonds = get_diamond_balance(sb)
-            print(f"[INFO] 初始钻石数量: {current_diamonds}")
-
-            total_rounds = 20
-            success_rounds = 0
-
-            for round_idx in range(1, total_rounds + 1):
-                print(f"\n--- 第 {round_idx}/{total_rounds} 轮看广告 ---")
-                btn_xpath = '//button[contains(., "Assistir Anúncio")]'
-
-                try:
-                    sb.wait_for_element(btn_xpath, by="xpath", timeout=15)
-                except Exception:
-                    print("[WARN] 未找到看广告按钮（可能今日次数已达上限或处于冷却中），停止运行。")
-                    break
-
-                main_window = sb.driver.current_window_handle
-                before_diamonds = get_diamond_balance(sb)
-
-                # 点击图三中的 "Assistir Anúncio (+2 💎)" 按钮
-                sb.click(btn_xpath, by="xpath")
-                print(f"[INFO] 已点击看广告按钮，当前钻石: {before_diamonds}，等待 21 秒...")
-
-                time.sleep(21)
-
-                # 若点击广告打开了新标签页/弹窗，关闭多余标签页并切回主页面
-                handles = sb.driver.window_handles
-                if len(handles) > 1:
-                    for h in handles:
-                        if h != main_window:
-                            sb.driver.switch_to.window(h)
-                            sb.driver.close()
-                    sb.driver.switch_to.window(main_window)
-
-                # 验证右上角钻石是否增加
-                after_diamonds = get_diamond_balance(sb)
-                if after_diamonds <= before_diamonds:
-                    # 给予短暂缓冲或刷新一次重新读取
-                    time.sleep(3)
-                    after_diamonds = get_diamond_balance(sb)
-
-                if after_diamonds <= before_diamonds:
-                    print("[INFO] 页面数值未自动刷新，尝试刷新页面验证...")
-                    sb.refresh()
-                    sb.wait_for_element('//button[contains(., "Assistir Anúncio")]', by="xpath", timeout=15)
-                    time.sleep(2)
-                    after_diamonds = get_diamond_balance(sb)
-
-                if after_diamonds > before_diamonds:
-                    gained = after_diamonds - before_diamonds
-                    success_rounds += 1
-                    print(f"[SUCCESS] 钻石验证成功！({before_diamonds} -> {after_diamonds}, +{gained})")
-                else:
-                    print(f"[ERROR] 钻石未增加 (仍为 {after_diamonds})，终止后续轮次。")
-                    break
-
-                # 每轮之间短暂停顿，避免请求过快
-                time.sleep(2)
-
-            print(f"\n[DONE] 任务结束，共成功完成 {success_rounds}/{total_rounds} 轮。")
+        print(f"\n[DONE] 任务结束，共成功完成 {completed}/{total_rounds} 轮。")
 
     finally:
         if sb_proc and sb_proc.poll() is None:
