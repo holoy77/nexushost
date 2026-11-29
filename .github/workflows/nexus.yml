@@ -3,7 +3,6 @@ name: NexusHost Watch Ads
 on:
   workflow_dispatch:
   schedule:
-    # 每天 UTC 02:00 (北京时间 10:00) 自动运行一次
     - cron: '0 2 * * *'
 
 jobs:
@@ -21,8 +20,10 @@ jobs:
           python-version: '3.11'
 
       - name: Install sing-box
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          SINGBOX_VERSION=$(curl -s https://api.github.com/repos/SagerNet/sing-box/releases/latest | grep -Po '"tag_name": "v\K[^"]*')
+          SINGBOX_VERSION=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/SagerNet/sing-box/releases/latest | jq -r '.tag_name' | sed 's/^v//')
           wget -q "https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VERSION}/sing-box-${SINGBOX_VERSION}-linux-amd64.tar.gz"
           tar -xzf "sing-box-${SINGBOX_VERSION}-linux-amd64.tar.gz"
           sudo mv "sing-box-${SINGBOX_VERSION}-linux-amd64/sing-box" /usr/local/bin/
