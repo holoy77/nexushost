@@ -98,6 +98,27 @@ def get_diamond_balance(sb) -> int:
     raise RuntimeError("未能读取到右上角钻石数量")
 
 
+def click_watch_ad_button(sb, btn_xpath: str):
+    try:
+        sb.click(btn_xpath, by="xpath")
+    except Exception:
+        # 兜底：无参 JS 直接查找并点击按钮，避免 arguments 未定义报错
+        clicked = sb.execute_script(
+            """
+            const btns = Array.from(document.querySelectorAll('button'));
+            const target = btns.find(b => b.innerText && b.innerText.includes('Assistir Anúncio'));
+            if (target) {
+                target.scrollIntoView({block: 'center'});
+                target.click();
+                return true;
+            }
+            return false;
+            """
+        )
+        if not clicked:
+            raise RuntimeError("未能点击到 Assistir Anúncio 按钮")
+
+
 def login_and_open_coins(sb, email: str, password: str):
     print("[INFO] 正在访问登录页面...", flush=True)
     sb.uc_open_with_reconnect("https://nexushost.cloud/login", reconnect_time=4)
@@ -122,18 +143,6 @@ def login_and_open_coins(sb, email: str, password: str):
     time.sleep(2)
 
 
-def cleanup_extra_tabs(sb):
-    try:
-        handles = sb.driver.window_handles
-        if len(handles) > 1:
-            for h in handles[1:]:
-                sb.driver.switch_to.window(h)
-                sb.driver.close()
-            sb.driver.switch_to.window(handles[0])
-    except Exception:
-        pass
-
-
 def run_browser_session(email: str, password: str, local_proxy_port: int, start_round: int, total_rounds: int):
     chrome_args = ",".join([
         "--disable-dev-shm-usage",
@@ -142,7 +151,6 @@ def run_browser_session(email: str, password: str, local_proxy_port: int, start_
         "--mute-audio",
     ])
 
-    # 在 Linux CI 环境下，uc=True 配合 xvfb=True（不要加 headless=True）运行虚拟无头模式最稳定
     with SB(
         uc=True,
         xvfb=True,
@@ -166,17 +174,10 @@ def run_browser_session(email: str, password: str, local_proxy_port: int, start_
                 return completed, True
 
             before_diamonds = get_diamond_balance(sb)
-
-            btn = sb.find_element(btn_xpath, by="xpath")
-            sb.execute_script("arguments[0].scrollIntoView({block: 'center'});", btn)
-            time.sleep(0.5)
-            sb.execute_script("arguments[0].click();", btn)
+            click_watch_ad_button(sb, btn_xpath)
             print(f"[INFO] 已点击看广告按钮，当前钻石: {before_diamonds}，等待 21 秒...", flush=True)
 
             time.sleep(21)
-
-            # 21 秒后再关闭可能弹出的广告新标签页，确保广告计时完整
-            cleanup_extra_tabs(sb)
 
             after_diamonds = get_diamond_balance(sb)
             if after_diamonds <= before_diamonds:
