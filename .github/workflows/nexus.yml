@@ -19,6 +19,10 @@ jobs:
         with:
           python-version: '3.11'
 
+      - name: Ensure Xvfb is installed
+        run: |
+          which Xvfb || (sudo apt-get update && sudo apt-get install -y xvfb)
+
       - name: Install sing-box
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -37,6 +41,7 @@ jobs:
 
       - name: Run NexusHost Ad Script
         env:
+          PYTHONUNBUFFERED: "1"
           NEXUS_EMAIL: ${{ secrets.NEXUS_EMAIL }}
           NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
           HY2_URI: ${{ secrets.HY2_URI }}
