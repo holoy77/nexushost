@@ -160,12 +160,10 @@ def run_browser_session(email: str, password: str, local_proxy_port: int, start_
             main_window = sb.driver.current_window_handle
             before_diamonds = get_diamond_balance(sb)
 
-            # 使用 JS 触发点击，避免遮罩层拦截或同步阻塞
             btn = sb.find_element(btn_xpath, by="xpath")
             sb.execute_script("arguments[0].click();", btn)
             print(f"[INFO] 已点击看广告按钮，当前钻石: {before_diamonds}，等待 21 秒...")
 
-            # 分段等待并及时清理弹出的重负载广告窗口，防止内存占用过高崩溃
             for sec in range(21):
                 time.sleep(1)
                 if sec in (3, 10, 20):
