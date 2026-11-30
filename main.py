@@ -98,25 +98,46 @@ def get_diamond_balance(sb) -> int:
     raise RuntimeError("未能读取到右上角钻石数量")
 
 
-def click_watch_ad_button(sb, btn_xpath: str):
+def click_button_by_text(sb, xpath: str, text_match: str):
     try:
-        sb.click(btn_xpath, by="xpath")
+        sb.click(xpath, by="xpath")
     except Exception:
-        # 兜底：无参 JS 直接查找并点击按钮，避免 arguments 未定义报错
         clicked = sb.execute_script(
-            """
+            f"""
             const btns = Array.from(document.querySelectorAll('button'));
-            const target = btns.find(b => b.innerText && b.innerText.includes('Assistir Anúncio'));
-            if (target) {
-                target.scrollIntoView({block: 'center'});
+            const target = btns.find(b => b.innerText && b.innerText.includes({json.dumps(text_match)}));
+            if (target && !target.disabled) {{
+                target.scrollIntoView({{block: 'center'}});
                 target.click();
                 return true;
-            }
+            }}
             return false;
             """
         )
         if not clicked:
-            raise RuntimeError("未能点击到 Assistir Anúncio 按钮")
+            raise RuntimeError(f"未能点击到 {text_match} 按钮")
+
+
+def claim_daily_reward(sb):
+    daily_xpath = '//button[contains(., "Resgatar Daily")]'
+    try:
+        if not sb.is_element_present(daily_xpath, by="xpath"):
+            print("[INFO] 今日每日奖励已领取或暂不可领取，跳过。", flush=True)
+            return
+
+        before_diamonds = get_diamond_balance(sb)
+        print("[INFO] 检测到每日奖励可领取，正在点击 Resgatar Daily...", flush=True)
+        click_button_by_text(sb, daily_xpath, "Resgatar Daily")
+        time.sleep(3)
+
+        after_diamonds = get_diamond_balance(sb)
+        if after_diamonds > before_diamonds:
+            gained = after_diamonds - before_diamonds
+            print(f"[SUCCESS] 每日奖励领取成功！({before_diamonds} -> {after_diamonds}, +{gained})", flush=True)
+        else:
+            print(f"[INFO] 已点击每日奖励按钮，当前钻石: {after_diamonds}", flush=True)
+    except Exception as e:
+        print(f"[WARN] 领取每日奖励时出现异常，继续执行看广告任务: {e}", flush=True)
 
 
 def login_and_open_coins(sb, email: str, password: str):
@@ -161,6 +182,8 @@ def run_browser_session(email: str, password: str, local_proxy_port: int, start_
         current_diamonds = get_diamond_balance(sb)
         print(f"[INFO] 当前钻石数量: {current_diamonds}", flush=True)
 
+        claim_daily_reward(sb)
+
         completed = start_round - 1
         btn_xpath = '//button[contains(., "Assistir Anúncio")]'
 
@@ -174,7 +197,7 @@ def run_browser_session(email: str, password: str, local_proxy_port: int, start_
                 return completed, True
 
             before_diamonds = get_diamond_balance(sb)
-            click_watch_ad_button(sb, btn_xpath)
+            click_button_by_text(sb, btn_xpath, "Assistir Anúncio")
             print(f"[INFO] 已点击看广告按钮，当前钻石: {before_diamonds}，等待 21 秒...", flush=True)
 
             time.sleep(21)
