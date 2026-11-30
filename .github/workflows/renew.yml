@@ -1,0 +1,57 @@
+name: NexusHost Renew Bot
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 3 */3 * *'
+
+jobs:
+  renew-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Ensure Xvfb is installed
+        run: |
+          which Xvfb || (sudo apt-get update && sudo apt-get install -y xvfb)
+
+      - name: Install sing-box
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SINGBOX_VERSION=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/SagerNet/sing-box/releases/latest | jq -r '.tag_name' | sed 's/^v//')
+          wget -q "https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VERSION}/sing-box-${SINGBOX_VERSION}-linux-amd64.tar.gz"
+          tar -xzf "sing-box-${SINGBOX_VERSION}-linux-amd64.tar.gz"
+          sudo mv "sing-box-${SINGBOX_VERSION}-linux-amd64/sing-box" /usr/local/bin/
+          rm -rf sing-box-*
+          sing-box version
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install seleniumbase
+
+      - name: Run NexusHost Renew Script
+        env:
+          PYTHONUNBUFFERED: "1"
+          NEXUS_EMAIL: ${{ secrets.NEXUS_EMAIL }}
+          NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
+          HY2_URI: ${{ secrets.HY2_URI }}
+        run: |
+          python renew.py
+
+      - name: Upload debug screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: renew-debug-screenshots
+          path: debug_renew_*.png
+          if-no-files-found: ignore
