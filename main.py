@@ -74,6 +74,69 @@ def parse_hy2_and_start_singbox(hy2_uri: str, local_port: int = 10808):
     return proc
 
 
+def install_fetch_hook(sb):
+    try:
+        sb.execute_script(
+            """
+            if (!window.__nexusHooked) {
+                window.__nexusHooked = true;
+                window.__nexusLogs = [];
+                const origFetch = window.fetch;
+                window.fetch = async function(...args) {
+                    const url = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';
+                    try {
+                        const res = await origFetch.apply(this, args);
+                        let body = '';
+                        try {
+                            body = (await res.clone().text()).slice(0, 300);
+                        } catch (e) {}
+                        window.__nexusLogs.push({url: url, status: res.status, body: body});
+                        return res;
+                    } catch (err) {
+                        window.__nexusLogs.push({url: url, status: 'ERR', body: String(err)});
+                        throw err;
+                    }
+                };
+            }
+            """
+        )
+    except Exception:
+        pass
+
+
+def pop_fetch_logs(sb) -> list:
+    try:
+        logs = sb.execute_script(
+            """
+            const logs = window.__nexusLogs || [];
+            window.__nexusLogs = [];
+            return logs;
+            """
+        )
+        return logs or []
+    except Exception:
+        return []
+
+
+def print_fetch_logs(sb, label: str):
+    logs = pop_fetch_logs(sb)
+    if not logs:
+        print(f"[DEBUG] {label} 未捕获到新的 fetch 接口请求", flush=True)
+        return
+    for item in logs:
+        print(
+            f"[DEBUG] {label} 接口返回 -> [{item.get('status')}] {item.get('url')} | {item.get('body')}",
+            flush=True,
+        )
+
+
+def save_debug_screenshot(sb, filename: str):
+    try:
+        sb.save_screenshot(filename)
+    except Exception:
+        pass
+
+
 def get_diamond_balance(sb) -> int:
     selectors = [
         '//*[contains(text(), "Saldo:")]',
@@ -98,55 +161,47 @@ def get_diamond_balance(sb) -> int:
     raise RuntimeError("未能读取到右上角钻石数量")
 
 
-def get_page_notifications(sb) -> list:
-    try:
-        texts = sb.execute_script(
-            """
-            const selectors = [
-                '[role="alert"]',
-                '[role="status"]',
-                '[role="dialog"]',
-                '[data-sonner-toast]',
-                '[data-radix-toast-viewport] li',
-                '.Toastify__toast',
-                '[class*="toast" i]',
-                '[class*="alert" i]'
-            ];
-            const results = new Set();
-            for (const sel of selectors) {
-                document.querySelectorAll(sel).forEach(el => {
-                    const t = (el.innerText || '').trim();
-                    if (t && t.length <= 300) {
-                        results.add(t.replace(/\\s+/g, ' '));
-                    }
-                });
-            }
-            return Array.from(results);
-            """
-        )
-        return texts or []
-    except Exception:
-        return []
-
-
 def click_button_by_text(sb, xpath: str, text_match: str):
     try:
-        sb.click(xpath, by="xpath")
-    except Exception:
-        clicked = sb.execute_script(
+        sb.execute_script(
             f"""
             const btns = Array.from(document.querySelectorAll('button'));
             const target = btns.find(b => b.innerText && b.innerText.includes({json.dumps(text_match)}));
-            if (target && !target.disabled) {{
-                target.scrollIntoView({{block: 'center'}});
-                target.click();
-                return true;
-            }}
-            return false;
+            if (target) target.scrollIntoView({{block: 'center'}});
             """
         )
-        if not clicked:
-            raise RuntimeError(f"未能点击到 {text_match} 按钮")
+        time.sleep(0.3)
+    except Exception:
+        pass
+
+    try:
+        sb.uc_click(xpath, by="xpath", timeout=10)
+        print(f"[DEBUG] 已通过 uc_click 点击: {text_match}", flush=True)
+        return
+    except Exception as e1:
+        print(f"[DEBUG] uc_click 失败 ({text_match}): {e1}", flush=True)
+
+    try:
+        sb.click(xpath, by="xpath", timeout=10)
+        print(f"[DEBUG] 已通过 sb.click 点击: {text_match}", flush=True)
+        return
+    except Exception as e2:
+        print(f"[DEBUG] sb.click 失败 ({text_match}): {e2}", flush=True)
+
+    clicked = sb.execute_script(
+        f"""
+        const btns = Array.from(document.querySelectorAll('button'));
+        const target = btns.find(b => b.innerText && b.innerText.includes({json.dumps(text_match)}));
+        if (target && !target.disabled) {{
+            target.click();
+            return true;
+        }}
+        return false;
+        """
+    )
+    if not clicked:
+        raise RuntimeError(f"未能点击到 {text_match} 按钮")
+    print(f"[DEBUG] 已通过 JS click 点击: {text_match}", flush=True)
 
 
 def claim_daily_reward(sb):
@@ -156,19 +211,22 @@ def claim_daily_reward(sb):
             print("[INFO] 今日每日奖励已领取或暂不可领取，跳过。", flush=True)
             return
 
+        install_fetch_hook(sb)
+        pop_fetch_logs(sb)
+
         before_diamonds = get_diamond_balance(sb)
         print("[INFO] 检测到每日奖励可领取，正在点击 Resgatar Daily...", flush=True)
         click_button_by_text(sb, daily_xpath, "Resgatar Daily")
-        time.sleep(3)
+        time.sleep(4)
 
-        notices = get_page_notifications(sb)
-        if notices:
-            print(f"[INFO] 每日奖励页面提示: {' | '.join(notices)}", flush=True)
+        print_fetch_logs(sb, "Daily")
 
         after_diamonds = get_diamond_balance(sb)
         if after_diamonds <= before_diamonds:
+            save_debug_screenshot(sb, "debug_after_daily.png")
             sb.refresh()
             time.sleep(3)
+            install_fetch_hook(sb)
             after_diamonds = get_diamond_balance(sb)
 
         if after_diamonds > before_diamonds:
@@ -195,6 +253,7 @@ def is_ad_playing(sb) -> bool:
 
 
 def login_and_open_coins(sb, email: str, password: str):
+    sb.set_window_size(1920, 1080)
     print("[INFO] 正在访问登录页面...", flush=True)
     sb.uc_open_with_reconnect("https://nexushost.cloud/login", reconnect_time=4)
     sb.wait_for_element('input[type="password"]', timeout=20)
@@ -216,6 +275,7 @@ def login_and_open_coins(sb, email: str, password: str):
     sb.open("https://nexushost.cloud/dashboard/coins")
     sb.wait_for_element('//button[contains(., "Assistir Anúncio")]', by="xpath", timeout=20)
     time.sleep(2)
+    install_fetch_hook(sb)
 
 
 def run_browser_session(email: str, password: str, local_proxy_port: int, start_round: int, total_rounds: int):
@@ -224,6 +284,7 @@ def run_browser_session(email: str, password: str, local_proxy_port: int, start_
         "--no-sandbox",
         "--disable-gpu",
         "--mute-audio",
+        "--window-size=1920,1080",
     ])
 
     with SB(
@@ -251,6 +312,9 @@ def run_browser_session(email: str, password: str, local_proxy_port: int, start_
                 print("[WARN] 未找到看广告按钮（可能今日次数已达上限或处于冷却中），停止运行。", flush=True)
                 return completed, True
 
+            install_fetch_hook(sb)
+            pop_fetch_logs(sb)
+
             before_diamonds = get_diamond_balance(sb)
             click_button_by_text(sb, btn_xpath, "Assistir Anúncio")
             time.sleep(2)
@@ -259,12 +323,12 @@ def run_browser_session(email: str, password: str, local_proxy_port: int, start_
                 print(f"[INFO] 广告已开始播放，当前钻石: {before_diamonds}，等待剩余 20 秒...", flush=True)
                 time.sleep(20)
             else:
-                notices = get_page_notifications(sb)
-                print(
-                    f"[WARN] 点击后未检测到广告播放窗口，页面提示: {' | '.join(notices) if notices else '无'}",
-                    flush=True,
-                )
+                print("[WARN] 点击后未检测到广告播放窗口", flush=True)
+                print_fetch_logs(sb, "AdClick")
+                save_debug_screenshot(sb, f"debug_ad_round_{round_idx}.png")
                 time.sleep(20)
+
+            print_fetch_logs(sb, "AdFinish")
 
             after_diamonds = get_diamond_balance(sb)
             if after_diamonds <= before_diamonds:
@@ -272,9 +336,6 @@ def run_browser_session(email: str, password: str, local_proxy_port: int, start_
                 after_diamonds = get_diamond_balance(sb)
 
             if after_diamonds <= before_diamonds:
-                notices = get_page_notifications(sb)
-                if notices:
-                    print(f"[INFO] 当前页面提示: {' | '.join(notices)}", flush=True)
                 print("[INFO] 页面数值未自动刷新，尝试刷新页面验证...", flush=True)
                 sb.refresh()
                 try:
@@ -282,6 +343,7 @@ def run_browser_session(email: str, password: str, local_proxy_port: int, start_
                 except Exception:
                     pass
                 time.sleep(2)
+                install_fetch_hook(sb)
                 after_diamonds = get_diamond_balance(sb)
 
             if after_diamonds > before_diamonds:
@@ -289,6 +351,7 @@ def run_browser_session(email: str, password: str, local_proxy_port: int, start_
                 completed = round_idx
                 print(f"[SUCCESS] 钻石验证成功！({before_diamonds} -> {after_diamonds}, +{gained})", flush=True)
             else:
+                save_debug_screenshot(sb, f"debug_ad_fail_{round_idx}.png")
                 print(f"[ERROR] 钻石未增加 (仍为 {after_diamonds})，终止后续轮次。", flush=True)
                 return completed, True
 
