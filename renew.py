@@ -1,0 +1,244 @@
+import json
+import os
+import subprocess
+import time
+import urllib.parse
+from seleniumbase import SB
+
+
+BOT_URL = os.environ.get(
+    "NEXUS_BOT_URL",
+    "https://nexushost.cloud/dashboard/bots/96748508-d68e-4284-8782-ef30d1ff2c3e",
+).strip()
+
+
+def parse_hy2_and_start_singbox(hy2_uri: str, local_port: int = 10808):
+    parsed = urllib.parse.urlparse(hy2_uri.strip())
+    if parsed.scheme not in ("hysteria2", "hy2"):
+        raise ValueError("无效的 Hysteria2 链接，必须以 hysteria2:// 或 hy2:// 开头")
+
+    password = urllib.parse.unquote(parsed.username or "")
+    server = parsed.hostname
+    port = parsed.port or 443
+    params = urllib.parse.parse_qs(parsed.query)
+
+    sni = params.get("sni", [server])[0]
+    insecure = params.get("insecure", ["0"])[0] in ("1", "true", "True")
+    obfs_type = params.get("obfs", [None])[0]
+    obfs_password = params.get("obfs-password", [None])[0]
+
+    outbound = {
+        "type": "hysteria2",
+        "tag": "proxy",
+        "server": server,
+        "server_port": port,
+        "password": password,
+        "tls": {
+            "enabled": True,
+            "server_name": sni,
+            "insecure": insecure,
+        },
+    }
+
+    if obfs_type and obfs_password:
+        outbound["obfs"] = {
+            "type": obfs_type,
+            "password": obfs_password,
+        }
+
+    config = {
+        "log": {"level": "warn"},
+        "inbounds": [
+            {
+                "type": "socks",
+                "tag": "socks-in",
+                "listen": "127.0.0.1",
+                "listen_port": local_port,
+            }
+        ],
+        "outbounds": [
+            outbound,
+            {"type": "direct", "tag": "direct"},
+        ],
+    }
+
+    with open("singbox_config.json", "w", encoding="utf-8") as f:
+        json.dump(config, f, indent=2)
+
+    proc = subprocess.Popen(
+        ["sing-box", "run", "-c", "singbox_config.json"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    time.sleep(3)
+    if proc.poll() is not None:
+        err = proc.stderr.read().decode("utf-8", errors="ignore")
+        raise RuntimeError(f"sing-box 启动失败: {err}")
+
+    print(f"[INFO] sing-box 已启动，本地 SOCKS5 端口: 127.0.0.1:{local_port}", flush=True)
+    return proc
+
+
+def click_button_by_text(sb, xpath: str, text_match: str):
+    try:
+        sb.click(xpath, by="xpath", timeout=10)
+        return
+    except Exception:
+        pass
+
+    sb.execute_script(
+        f"""
+        (() => {{
+            const btns = Array.from(document.querySelectorAll('button'));
+            const target = btns.find(b => b.innerText && b.innerText.includes({json.dumps(text_match)}));
+            if (target && !target.disabled) {{
+                target.scrollIntoView({{block: 'center'}});
+                target.click();
+            }}
+        }})();
+        """
+    )
+
+
+def close_announcement_modal(sb):
+    modal_btn_xpath = '//button[contains(., "Entendido")]'
+    for _ in range(3):
+        try:
+            if sb.is_element_visible(modal_btn_xpath, by="xpath"):
+                print("[INFO] 检测到弹窗，正在点击 Entendido 关闭...", flush=True)
+                click_button_by_text(sb, modal_btn_xpath, "Entendido")
+                time.sleep(1.5)
+            else:
+                break
+        except Exception:
+            break
+
+
+def login_and_open_bot(sb, email: str, password: str):
+    sb.set_window_size(1920, 1080)
+    print("[INFO] 正在访问登录页面...", flush=True)
+    sb.uc_open_with_reconnect("https://nexushost.cloud/login", reconnect_time=4)
+    sb.wait_for_element('input[type="password"]', timeout=20)
+
+    sb.type('input[type="email"], input[name*="email" i]', email)
+    sb.type('input[type="password"]', password)
+
+    sb.click('//button[contains(., "Acessar Plataforma")]', by="xpath")
+    print("[INFO] 已点击登录，等待跳转...", flush=True)
+
+    for _ in range(20):
+        if "/login" not in sb.get_current_url():
+            break
+        time.sleep(1)
+    else:
+        sb.save_screenshot("debug_renew_login_timeout.png")
+        raise RuntimeError("登录超时或失败，仍停留在登录页面")
+
+    print(f"[INFO] 登录成功，正在进入服务器续期页面: {BOT_URL}", flush=True)
+    sb.open(BOT_URL)
+    sb.wait_for_element('//button[contains(., "Renovar")]', by="xpath", timeout=25)
+    time.sleep(2)
+    close_announcement_modal(sb)
+
+
+def run_renew_session(email: str, password: str, local_proxy_port: int):
+    chrome_args = ",".join([
+        "--disable-dev-shm-usage",
+        "--no-sandbox",
+        "--disable-gpu",
+        "--mute-audio",
+        "--window-size=1920,1080",
+    ])
+
+    with SB(
+        uc=True,
+        xvfb=True,
+        proxy=f"socks5://127.0.0.1:{local_proxy_port}",
+        chromium_arg=chrome_args,
+    ) as sb:
+        login_and_open_bot(sb, email, password)
+
+        renew_xpath = '//button[contains(., "Renovar")]'
+        btn = sb.find_element(renew_xpath, by="xpath")
+        btn_text = btn.text.strip()
+        is_disabled = (btn.get_attribute("disabled") is not None) or (not btn.is_enabled())
+
+        print(f"[INFO] 检测到续期按钮: {btn_text} (disabled={is_disabled})", flush=True)
+
+        if is_disabled or "em " in btn_text.lower():
+            print(f"[INFO] 当前尚在冷却期内 ({btn_text})，跳过本次续期。", flush=True)
+            return
+
+        print("[INFO] 续期按钮可用，正在点击 Renovar...", flush=True)
+        click_button_by_text(sb, renew_xpath, "Renovar")
+        time.sleep(3)
+
+        confirm_xpaths = [
+            '//button[contains(., "Confirmar")]',
+            '//button[contains(., "Sim")]',
+            '//*[@role="dialog"]//button[contains(., "Renovar")]',
+        ]
+        for cx in confirm_xpaths:
+            try:
+                if sb.is_element_visible(cx, by="xpath"):
+                    print("[INFO] 检测到二次确认弹窗，正在点击确认...", flush=True)
+                    sb.click(cx, by="xpath", timeout=10)
+                    time.sleep(3)
+                    break
+            except Exception:
+                continue
+
+        html = sb.get_page_source()
+        if "Uptime Renovado" in html:
+            print("[SUCCESS] 服务器续期成功！(Uptime Renovado)", flush=True)
+            close_announcement_modal(sb)
+            return
+
+        sb.refresh()
+        time.sleep(3)
+        close_announcement_modal(sb)
+
+        try:
+            after_btn = sb.find_element(renew_xpath, by="xpath")
+            after_text = after_btn.text.strip()
+            after_disabled = (after_btn.get_attribute("disabled") is not None) or (not after_btn.is_enabled())
+            if after_disabled or "em " in after_text.lower():
+                print(f"[SUCCESS] 刷新验证续期成功！当前按钮状态: {after_text}", flush=True)
+                return
+        except Exception:
+            pass
+
+        sb.save_screenshot("debug_renew_fail.png")
+        raise RuntimeError("点击续期后未检测到成功提示，请查看 debug_renew_fail.png 截图")
+
+
+def main():
+    email = os.environ.get("NEXUS_EMAIL", "").strip()
+    password = os.environ.get("NEXUS_PASSWORD", "").strip()
+    hy2_uri = os.environ.get("HY2_URI", "").strip()
+
+    if not email or not password or not hy2_uri:
+        raise ValueError("请设置环境变量: NEXUS_EMAIL, NEXUS_PASSWORD, HY2_URI")
+
+    local_proxy_port = 10808
+    sb_proc = parse_hy2_and_start_singbox(hy2_uri, local_proxy_port)
+
+    max_retries = 2
+    try:
+        for attempt in range(1, max_retries + 1):
+            try:
+                run_renew_session(email, password, local_proxy_port)
+                break
+            except Exception as e:
+                print(f"[WARN] 续期执行异常 (第 {attempt}/{max_retries} 次尝试): {e}", flush=True)
+                if attempt == max_retries:
+                    raise
+                time.sleep(3)
+    finally:
+        if sb_proc and sb_proc.poll() is None:
+            sb_proc.terminate()
+            sb_proc.wait()
+
+
+if __name__ == "__main__":
+    main()
