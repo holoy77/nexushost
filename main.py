@@ -74,28 +74,41 @@ def parse_hy2_and_start_singbox(hy2_uri: str, local_port: int = 10808):
     return proc
 
 
-def install_fetch_hook(sb):
+def install_network_hook(sb):
     try:
         sb.execute_script(
             """
             if (!window.__nexusHooked) {
                 window.__nexusHooked = true;
                 window.__nexusLogs = [];
+
                 const origFetch = window.fetch;
                 window.fetch = async function(...args) {
                     const url = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';
                     try {
                         const res = await origFetch.apply(this, args);
                         let body = '';
-                        try {
-                            body = (await res.clone().text()).slice(0, 300);
-                        } catch (e) {}
-                        window.__nexusLogs.push({url: url, status: res.status, body: body});
+                        try { body = (await res.clone().text()).slice(0, 300); } catch (e) {}
+                        window.__nexusLogs.push({type: 'fetch', url: url, status: res.status, body: body});
                         return res;
                     } catch (err) {
-                        window.__nexusLogs.push({url: url, status: 'ERR', body: String(err)});
+                        window.__nexusLogs.push({type: 'fetch', url: url, status: 'ERR', body: String(err)});
                         throw err;
                     }
+                };
+
+                const origOpen = XMLHttpRequest.prototype.open;
+                const origSend = XMLHttpRequest.prototype.send;
+                XMLHttpRequest.prototype.open = function(method, url) {
+                    this.__url = url;
+                    return origOpen.apply(this, arguments);
+                };
+                XMLHttpRequest.prototype.send = function() {
+                    this.addEventListener('loadend', function() {
+                        const body = typeof this.responseText === 'string' ? this.responseText.slice(0, 300) : '';
+                        window.__nexusLogs.push({type: 'xhr', url: this.__url || '', status: this.status, body: body});
+                    });
+                    return origSend.apply(this, arguments);
                 };
             }
             """
@@ -104,7 +117,7 @@ def install_fetch_hook(sb):
         pass
 
 
-def pop_fetch_logs(sb) -> list:
+def pop_network_logs(sb) -> list:
     try:
         logs = sb.execute_script(
             """
@@ -118,23 +131,51 @@ def pop_fetch_logs(sb) -> list:
         return []
 
 
-def print_fetch_logs(sb, label: str):
-    logs = pop_fetch_logs(sb)
+def print_network_logs(sb, label: str):
+    logs = pop_network_logs(sb)
     if not logs:
-        print(f"[DEBUG] {label} 未捕获到新的 fetch 接口请求", flush=True)
+        print(f"[DEBUG] {label} 未捕获到新的网络请求", flush=True)
         return
     for item in logs:
         print(
-            f"[DEBUG] {label} 接口返回 -> [{item.get('status')}] {item.get('url')} | {item.get('body')}",
+            f"[DEBUG] {label} ({item.get('type')}) -> [{item.get('status')}] {item.get('url')} | {item.get('body')}",
             flush=True,
         )
+
+
+def inspect_button(sb, text_match: str):
+    try:
+        info = sb.execute_script(
+            f"""
+            const btns = Array.from(document.querySelectorAll('button'));
+            const target = btns.find(b => b.innerText && b.innerText.includes({json.dumps(text_match)}));
+            if (!target) return {{found: false}};
+            target.scrollIntoView({{block: 'center'}});
+            const r = target.getBoundingClientRect();
+            const cx = Math.floor(r.left + r.width / 2);
+            const cy = Math.floor(r.top + r.height / 2);
+            const topEl = document.elementFromPoint(cx, cy);
+            return {{
+                found: true,
+                text: target.innerText.trim(),
+                disabled: target.disabled,
+                rect: {{x: Math.floor(r.left), y: Math.floor(r.top), w: Math.floor(r.width), h: Math.floor(r.height)}},
+                covered: topEl ? !target.contains(topEl) : true,
+                topTag: topEl ? (topEl.tagName + '.' + (topEl.className || '').toString().slice(0, 60)) : 'none'
+            }};
+            """
+        )
+        print(f"[DEBUG] 按钮状态 ({text_match}): {info}", flush=True)
+    except Exception as e:
+        print(f"[DEBUG] 检查按钮失败 ({text_match}): {e}", flush=True)
 
 
 def save_debug_screenshot(sb, filename: str):
     try:
         sb.save_screenshot(filename)
-    except Exception:
-        pass
+        print(f"[DEBUG] 已保存截图: {filename}", flush=True)
+    except Exception as e:
+        print(f"[DEBUG] 保存截图失败 ({filename}): {e}", flush=True)
 
 
 def get_diamond_balance(sb) -> int:
@@ -162,31 +203,13 @@ def get_diamond_balance(sb) -> int:
 
 
 def click_button_by_text(sb, xpath: str, text_match: str):
-    try:
-        sb.execute_script(
-            f"""
-            const btns = Array.from(document.querySelectorAll('button'));
-            const target = btns.find(b => b.innerText && b.innerText.includes({json.dumps(text_match)}));
-            if (target) target.scrollIntoView({{block: 'center'}});
-            """
-        )
-        time.sleep(0.3)
-    except Exception:
-        pass
-
-    try:
-        sb.uc_click(xpath, by="xpath", timeout=10)
-        print(f"[DEBUG] 已通过 uc_click 点击: {text_match}", flush=True)
-        return
-    except Exception as e1:
-        print(f"[DEBUG] uc_click 失败 ({text_match}): {e1}", flush=True)
-
+    inspect_button(sb, text_match)
     try:
         sb.click(xpath, by="xpath", timeout=10)
         print(f"[DEBUG] 已通过 sb.click 点击: {text_match}", flush=True)
         return
-    except Exception as e2:
-        print(f"[DEBUG] sb.click 失败 ({text_match}): {e2}", flush=True)
+    except Exception as e:
+        print(f"[DEBUG] sb.click 失败 ({text_match}): {e}", flush=True)
 
     clicked = sb.execute_script(
         f"""
@@ -207,26 +230,27 @@ def click_button_by_text(sb, xpath: str, text_match: str):
 def claim_daily_reward(sb):
     daily_xpath = '//button[contains(., "Resgatar Daily")]'
     try:
+        save_debug_screenshot(sb, "debug_1_coins_page.png")
         if not sb.is_element_present(daily_xpath, by="xpath"):
             print("[INFO] 今日每日奖励已领取或暂不可领取，跳过。", flush=True)
             return
 
-        install_fetch_hook(sb)
-        pop_fetch_logs(sb)
+        install_network_hook(sb)
+        pop_network_logs(sb)
 
         before_diamonds = get_diamond_balance(sb)
         print("[INFO] 检测到每日奖励可领取，正在点击 Resgatar Daily...", flush=True)
         click_button_by_text(sb, daily_xpath, "Resgatar Daily")
         time.sleep(4)
 
-        print_fetch_logs(sb, "Daily")
+        print_network_logs(sb, "Daily")
+        save_debug_screenshot(sb, "debug_2_after_daily.png")
 
         after_diamonds = get_diamond_balance(sb)
         if after_diamonds <= before_diamonds:
-            save_debug_screenshot(sb, "debug_after_daily.png")
             sb.refresh()
             time.sleep(3)
-            install_fetch_hook(sb)
+            install_network_hook(sb)
             after_diamonds = get_diamond_balance(sb)
 
         if after_diamonds > before_diamonds:
@@ -269,13 +293,14 @@ def login_and_open_coins(sb, email: str, password: str):
             break
         time.sleep(1)
     else:
+        save_debug_screenshot(sb, "debug_login_timeout.png")
         raise RuntimeError("登录超时或失败，仍停留在登录页面")
 
     print("[INFO] 登录成功，正在进入钻石任务页面...", flush=True)
     sb.open("https://nexushost.cloud/dashboard/coins")
     sb.wait_for_element('//button[contains(., "Assistir Anúncio")]', by="xpath", timeout=20)
     time.sleep(2)
-    install_fetch_hook(sb)
+    install_network_hook(sb)
 
 
 def run_browser_session(email: str, password: str, local_proxy_port: int, start_round: int, total_rounds: int):
@@ -309,26 +334,29 @@ def run_browser_session(email: str, password: str, local_proxy_port: int, start_
             try:
                 sb.wait_for_element(btn_xpath, by="xpath", timeout=15)
             except Exception:
+                save_debug_screenshot(sb, f"debug_no_ad_btn_{round_idx}.png")
                 print("[WARN] 未找到看广告按钮（可能今日次数已达上限或处于冷却中），停止运行。", flush=True)
                 return completed, True
 
-            install_fetch_hook(sb)
-            pop_fetch_logs(sb)
+            install_network_hook(sb)
+            pop_network_logs(sb)
 
             before_diamonds = get_diamond_balance(sb)
             click_button_by_text(sb, btn_xpath, "Assistir Anúncio")
-            time.sleep(2)
+            time.sleep(3)
+
+            if round_idx == 1:
+                save_debug_screenshot(sb, "debug_3_after_ad_click.png")
 
             if is_ad_playing(sb):
-                print(f"[INFO] 广告已开始播放，当前钻石: {before_diamonds}，等待剩余 20 秒...", flush=True)
-                time.sleep(20)
+                print(f"[INFO] 广告已开始播放，当前钻石: {before_diamonds}，等待剩余 19 秒...", flush=True)
+                time.sleep(19)
             else:
                 print("[WARN] 点击后未检测到广告播放窗口", flush=True)
-                print_fetch_logs(sb, "AdClick")
-                save_debug_screenshot(sb, f"debug_ad_round_{round_idx}.png")
-                time.sleep(20)
+                print_network_logs(sb, "AdClick")
+                time.sleep(19)
 
-            print_fetch_logs(sb, "AdFinish")
+            print_network_logs(sb, "AdFinish")
 
             after_diamonds = get_diamond_balance(sb)
             if after_diamonds <= before_diamonds:
@@ -343,7 +371,7 @@ def run_browser_session(email: str, password: str, local_proxy_port: int, start_
                 except Exception:
                     pass
                 time.sleep(2)
-                install_fetch_hook(sb)
+                install_network_hook(sb)
                 after_diamonds = get_diamond_balance(sb)
 
             if after_diamonds > before_diamonds:
@@ -351,7 +379,7 @@ def run_browser_session(email: str, password: str, local_proxy_port: int, start_
                 completed = round_idx
                 print(f"[SUCCESS] 钻石验证成功！({before_diamonds} -> {after_diamonds}, +{gained})", flush=True)
             else:
-                save_debug_screenshot(sb, f"debug_ad_fail_{round_idx}.png")
+                save_debug_screenshot(sb, f"debug_4_ad_fail_{round_idx}.png")
                 print(f"[ERROR] 钻石未增加 (仍为 {after_diamonds})，终止后续轮次。", flush=True)
                 return completed, True
 
