@@ -98,6 +98,37 @@ def get_diamond_balance(sb) -> int:
     raise RuntimeError("未能读取到右上角钻石数量")
 
 
+def get_page_notifications(sb) -> list:
+    try:
+        texts = sb.execute_script(
+            """
+            const selectors = [
+                '[role="alert"]',
+                '[role="status"]',
+                '[role="dialog"]',
+                '[data-sonner-toast]',
+                '[data-radix-toast-viewport] li',
+                '.Toastify__toast',
+                '[class*="toast" i]',
+                '[class*="alert" i]'
+            ];
+            const results = new Set();
+            for (const sel of selectors) {
+                document.querySelectorAll(sel).forEach(el => {
+                    const t = (el.innerText || '').trim();
+                    if (t && t.length <= 300) {
+                        results.add(t.replace(/\\s+/g, ' '));
+                    }
+                });
+            }
+            return Array.from(results);
+            """
+        )
+        return texts or []
+    except Exception:
+        return []
+
+
 def click_button_by_text(sb, xpath: str, text_match: str):
     try:
         sb.click(xpath, by="xpath")
@@ -130,14 +161,37 @@ def claim_daily_reward(sb):
         click_button_by_text(sb, daily_xpath, "Resgatar Daily")
         time.sleep(3)
 
+        notices = get_page_notifications(sb)
+        if notices:
+            print(f"[INFO] 每日奖励页面提示: {' | '.join(notices)}", flush=True)
+
         after_diamonds = get_diamond_balance(sb)
+        if after_diamonds <= before_diamonds:
+            sb.refresh()
+            time.sleep(3)
+            after_diamonds = get_diamond_balance(sb)
+
         if after_diamonds > before_diamonds:
             gained = after_diamonds - before_diamonds
             print(f"[SUCCESS] 每日奖励领取成功！({before_diamonds} -> {after_diamonds}, +{gained})", flush=True)
         else:
-            print(f"[INFO] 已点击每日奖励按钮，当前钻石: {after_diamonds}", flush=True)
+            print(f"[WARN] 点击每日奖励后钻石未变化 (仍为 {after_diamonds})，继续执行看广告。", flush=True)
     except Exception as e:
         print(f"[WARN] 领取每日奖励时出现异常，继续执行看广告任务: {e}", flush=True)
+
+
+def is_ad_playing(sb) -> bool:
+    try:
+        return bool(
+            sb.execute_script(
+                """
+                const body = document.body ? document.body.innerText : '';
+                return body.includes('Assistindo Anúncio') || body.includes('Anúncio Parceiro Nexus');
+                """
+            )
+        )
+    except Exception:
+        return False
 
 
 def login_and_open_coins(sb, email: str, password: str):
@@ -182,7 +236,8 @@ def run_browser_session(email: str, password: str, local_proxy_port: int, start_
         current_diamonds = get_diamond_balance(sb)
         print(f"[INFO] 当前钻石数量: {current_diamonds}", flush=True)
 
-        claim_daily_reward(sb)
+        if start_round == 1:
+            claim_daily_reward(sb)
 
         completed = start_round - 1
         btn_xpath = '//button[contains(., "Assistir Anúncio")]'
@@ -198,9 +253,18 @@ def run_browser_session(email: str, password: str, local_proxy_port: int, start_
 
             before_diamonds = get_diamond_balance(sb)
             click_button_by_text(sb, btn_xpath, "Assistir Anúncio")
-            print(f"[INFO] 已点击看广告按钮，当前钻石: {before_diamonds}，等待 21 秒...", flush=True)
+            time.sleep(2)
 
-            time.sleep(21)
+            if is_ad_playing(sb):
+                print(f"[INFO] 广告已开始播放，当前钻石: {before_diamonds}，等待剩余 20 秒...", flush=True)
+                time.sleep(20)
+            else:
+                notices = get_page_notifications(sb)
+                print(
+                    f"[WARN] 点击后未检测到广告播放窗口，页面提示: {' | '.join(notices) if notices else '无'}",
+                    flush=True,
+                )
+                time.sleep(20)
 
             after_diamonds = get_diamond_balance(sb)
             if after_diamonds <= before_diamonds:
@@ -208,6 +272,9 @@ def run_browser_session(email: str, password: str, local_proxy_port: int, start_
                 after_diamonds = get_diamond_balance(sb)
 
             if after_diamonds <= before_diamonds:
+                notices = get_page_notifications(sb)
+                if notices:
+                    print(f"[INFO] 当前页面提示: {' | '.join(notices)}", flush=True)
                 print("[INFO] 页面数值未自动刷新，尝试刷新页面验证...", flush=True)
                 sb.refresh()
                 try:
