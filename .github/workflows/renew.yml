@@ -2,8 +2,6 @@ name: NexusHost Renew Bot
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: '0 3 */3 * *'
 
 jobs:
   renew-bot:
