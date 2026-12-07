@@ -80,6 +80,31 @@ def parse_hy2_and_start_singbox(hy2_uri: str, local_port: int = 10808):
     return proc
 
 
+def is_button_disabled(btn) -> bool:
+    try:
+        disabled_attr = btn.get_attribute("disabled")
+        if disabled_attr is not None and str(disabled_attr).lower() != "false":
+            return True
+    except Exception:
+        pass
+
+    try:
+        aria_disabled = btn.get_attribute("aria-disabled")
+        if aria_disabled is not None and str(aria_disabled).lower() == "true":
+            return True
+    except Exception:
+        pass
+
+    try:
+        fn = getattr(btn, "is_enabled", None)
+        if callable(fn):
+            return not fn()
+    except Exception:
+        pass
+
+    return False
+
+
 def js_click_button_by_text(sb, text_match: str):
     sb.execute_script(
         f"""
@@ -138,8 +163,8 @@ def check_renew_success(sb, renew_xpath: str) -> bool:
 
     try:
         after_btn = sb.find_element(renew_xpath, by="xpath")
-        after_text = after_btn.text.strip()
-        after_disabled = (after_btn.get_attribute("disabled") is not None) or (not after_btn.is_enabled())
+        after_text = (after_btn.text or "").strip()
+        after_disabled = is_button_disabled(after_btn)
         if after_disabled or "em " in after_text.lower():
             print(f"[SUCCESS] 按钮已进入冷却状态 ({after_text})，续期成功！", flush=True)
             return True
@@ -159,7 +184,7 @@ def try_confirm_dialog(sb):
     for cx in confirm_xpaths:
         try:
             if sb.is_element_visible(cx, by="xpath"):
-                print(f"[INFO] 检测到二次确认弹窗，正在点击确认...", flush=True)
+                print("[INFO] 检测到二次确认弹窗，正在点击确认...", flush=True)
                 sb.click(cx, by="xpath", timeout=10)
                 time.sleep(3)
                 return True
@@ -215,8 +240,8 @@ def run_renew_session(email: str, password: str, local_proxy_port: int):
 
         renew_xpath = '//button[contains(., "Renovar")]'
         btn = sb.find_element(renew_xpath, by="xpath")
-        btn_text = btn.text.strip()
-        is_disabled = (btn.get_attribute("disabled") is not None) or (not btn.is_enabled())
+        btn_text = (btn.text or "").strip()
+        is_disabled = is_button_disabled(btn)
 
         print(f"[INFO] 检测到续期按钮: {btn_text} (disabled={is_disabled})", flush=True)
 
