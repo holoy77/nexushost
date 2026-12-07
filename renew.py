@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import subprocess
 import time
 import urllib.parse
@@ -79,13 +80,7 @@ def parse_hy2_and_start_singbox(hy2_uri: str, local_port: int = 10808):
     return proc
 
 
-def click_button_by_text(sb, xpath: str, text_match: str):
-    try:
-        sb.click(xpath, by="xpath", timeout=10)
-        return
-    except Exception:
-        pass
-
+def js_click_button_by_text(sb, text_match: str):
     sb.execute_script(
         f"""
         (() => {{
@@ -100,6 +95,15 @@ def click_button_by_text(sb, xpath: str, text_match: str):
     )
 
 
+def click_button_by_text(sb, xpath: str, text_match: str):
+    try:
+        sb.click(xpath, by="xpath", timeout=10)
+        return
+    except Exception:
+        pass
+    js_click_button_by_text(sb, text_match)
+
+
 def close_announcement_modal(sb):
     modal_btn_xpath = '//button[contains(., "Entendido")]'
     for _ in range(3):
@@ -112,6 +116,56 @@ def close_announcement_modal(sb):
                 break
         except Exception:
             break
+
+
+def get_remaining_time_text(sb) -> str:
+    try:
+        html = sb.get_page_source()
+        match = re.search(r"(\d+h\s*\d*m?\s*restantes|\d+m\s*restantes)", html, re.IGNORECASE)
+        if match:
+            return match.group(1)
+    except Exception:
+        pass
+    return "未知"
+
+
+def check_renew_success(sb, renew_xpath: str) -> bool:
+    html = sb.get_page_source()
+    if "Uptime Renovado" in html:
+        print("[SUCCESS] 服务器续期成功！(检测到 Uptime Renovado 弹窗)", flush=True)
+        close_announcement_modal(sb)
+        return True
+
+    try:
+        after_btn = sb.find_element(renew_xpath, by="xpath")
+        after_text = after_btn.text.strip()
+        after_disabled = (after_btn.get_attribute("disabled") is not None) or (not after_btn.is_enabled())
+        if after_disabled or "em " in after_text.lower():
+            print(f"[SUCCESS] 按钮已进入冷却状态 ({after_text})，续期成功！", flush=True)
+            return True
+    except Exception:
+        pass
+
+    return False
+
+
+def try_confirm_dialog(sb):
+    confirm_xpaths = [
+        '//button[contains(., "Confirmar")]',
+        '//button[contains(., "Sim")]',
+        '//button[contains(., "Continuar")]',
+        '//*[@role="dialog"]//button[contains(., "Renovar")]',
+    ]
+    for cx in confirm_xpaths:
+        try:
+            if sb.is_element_visible(cx, by="xpath"):
+                print(f"[INFO] 检测到二次确认弹窗，正在点击确认...", flush=True)
+                sb.click(cx, by="xpath", timeout=10)
+                time.sleep(3)
+                return True
+        except Exception:
+            continue
+    return False
 
 
 def login_and_open_bot(sb, email: str, password: str):
@@ -157,6 +211,7 @@ def run_renew_session(email: str, password: str, local_proxy_port: int):
         chromium_arg=chrome_args,
     ) as sb:
         login_and_open_bot(sb, email, password)
+        print(f"[INFO] 当前剩余时间: {get_remaining_time_text(sb)}", flush=True)
 
         renew_xpath = '//button[contains(., "Renovar")]'
         btn = sb.find_element(renew_xpath, by="xpath")
@@ -170,43 +225,32 @@ def run_renew_session(email: str, password: str, local_proxy_port: int):
             return
 
         print("[INFO] 续期按钮可用，正在点击 Renovar...", flush=True)
+        close_announcement_modal(sb)
         click_button_by_text(sb, renew_xpath, "Renovar")
         time.sleep(3)
+        try_confirm_dialog(sb)
 
-        confirm_xpaths = [
-            '//button[contains(., "Confirmar")]',
-            '//button[contains(., "Sim")]',
-            '//*[@role="dialog"]//button[contains(., "Renovar")]',
-        ]
-        for cx in confirm_xpaths:
-            try:
-                if sb.is_element_visible(cx, by="xpath"):
-                    print("[INFO] 检测到二次确认弹窗，正在点击确认...", flush=True)
-                    sb.click(cx, by="xpath", timeout=10)
-                    time.sleep(3)
-                    break
-            except Exception:
-                continue
-
-        html = sb.get_page_source()
-        if "Uptime Renovado" in html:
-            print("[SUCCESS] 服务器续期成功！(Uptime Renovado)", flush=True)
-            close_announcement_modal(sb)
+        if check_renew_success(sb, renew_xpath):
+            print(f"[INFO] 续期后剩余时间: {get_remaining_time_text(sb)}", flush=True)
             return
 
+        print("[WARN] 首次点击未检测到续期生效，尝试 JS 补点一次...", flush=True)
+        js_click_button_by_text(sb, "Renovar")
+        time.sleep(3)
+        try_confirm_dialog(sb)
+
+        if check_renew_success(sb, renew_xpath):
+            print(f"[INFO] 续期后剩余时间: {get_remaining_time_text(sb)}", flush=True)
+            return
+
+        print("[INFO] 刷新页面进行最终校验...", flush=True)
         sb.refresh()
         time.sleep(3)
         close_announcement_modal(sb)
 
-        try:
-            after_btn = sb.find_element(renew_xpath, by="xpath")
-            after_text = after_btn.text.strip()
-            after_disabled = (after_btn.get_attribute("disabled") is not None) or (not after_btn.is_enabled())
-            if after_disabled or "em " in after_text.lower():
-                print(f"[SUCCESS] 刷新验证续期成功！当前按钮状态: {after_text}", flush=True)
-                return
-        except Exception:
-            pass
+        if check_renew_success(sb, renew_xpath):
+            print(f"[INFO] 续期后剩余时间: {get_remaining_time_text(sb)}", flush=True)
+            return
 
         sb.save_screenshot("debug_renew_fail.png")
         raise RuntimeError("点击续期后未检测到成功提示，请查看 debug_renew_fail.png 截图")
