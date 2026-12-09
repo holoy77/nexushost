@@ -7,6 +7,10 @@ import urllib.parse
 from seleniumbase import SB
 
 
+PASSWORD_SELECTOR = 'input[type="password"], input[name*="pass" i], input[name*="senha" i]'
+EMAIL_SELECTOR = 'input[type="email"], input[name*="email" i], input[placeholder*="mail" i]'
+
+
 def parse_hy2_and_start_singbox(hy2_uri: str, local_port: int = 10808):
     parsed = urllib.parse.urlparse(hy2_uri.strip())
     if parsed.scheme not in ("hysteria2", "hy2"):
@@ -71,6 +75,20 @@ def parse_hy2_and_start_singbox(hy2_uri: str, local_port: int = 10808):
         raise RuntimeError(f"sing-box 启动失败: {err}")
 
     print(f"[INFO] sing-box 已启动，本地 SOCKS5 端口: 127.0.0.1:{local_port}", flush=True)
+
+    try:
+        res = subprocess.run(
+            ["curl", "-fsSL", "-x", f"socks5h://127.0.0.1:{local_port}", "-m", "10", "https://api.ipify.org"],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            print(f"[INFO] 代理连通性正常，出口 IP: {res.stdout.strip()}", flush=True)
+        else:
+            print(f"[WARN] 代理连通性测试失败: {res.stderr.strip()}", flush=True)
+    except Exception as e:
+        print(f"[WARN] 代理检测异常: {e}", flush=True)
+
     return proc
 
 
@@ -170,23 +188,77 @@ def is_ad_playing(sb) -> bool:
         return False
 
 
+def wait_for_login_form(sb, screenshot_name: str, timeout: int = 30):
+    deadline = time.time() + timeout
+    captcha_tried = False
+    tab_tried = False
+
+    while time.time() < deadline:
+        if sb.is_element_visible(PASSWORD_SELECTOR):
+            return
+
+        title = (sb.get_title() or "").lower()
+        html = (sb.get_page_source() or "").lower()
+
+        if not captcha_tried and ("just a moment" in title or "cf-turnstile" in html or "challenge-platform" in html):
+            print("[INFO] 检测到 Cloudflare 验证，尝试自动过盾...", flush=True)
+            captcha_tried = True
+            try:
+                sb.uc_gui_click_captcha()
+            except Exception as e:
+                print(f"[WARN] 过盾点击异常: {e}", flush=True)
+            time.sleep(5)
+            continue
+
+        if not tab_tried:
+            for xpath in [
+                '//button[contains(., "Entrar")]',
+                '//button[contains(., "E-mail")]',
+                '//button[contains(., "Email")]',
+            ]:
+                try:
+                    if sb.is_element_visible(xpath, by="xpath") and not sb.is_element_visible(PASSWORD_SELECTOR):
+                        sb.click(xpath, by="xpath")
+                        tab_tried = True
+                        time.sleep(1.5)
+                        break
+                except Exception:
+                    continue
+
+        time.sleep(1)
+
+    cur_url = sb.get_current_url()
+    cur_title = sb.get_title()
+    body_text = ""
+    try:
+        body_text = (sb.get_text("body") or "").strip().replace("\n", " ")[:400]
+    except Exception:
+        pass
+
+    sb.save_screenshot(screenshot_name)
+    print(f"[DEBUG] 登录页加载超时 | URL: {cur_url} | Title: {cur_title}", flush=True)
+    print(f"[DEBUG] 页面内容片段: {body_text}", flush=True)
+    raise RuntimeError(f"未能找到密码输入框，已保存截图 {screenshot_name}")
+
+
 def login_and_open_coins(sb, email: str, password: str):
     sb.set_window_size(1920, 1080)
     print("[INFO] 正在访问登录页面...", flush=True)
-    sb.uc_open_with_reconnect("https://nexushost.cloud/login", reconnect_time=4)
-    sb.wait_for_element('input[type="password"]', timeout=20)
+    sb.uc_open_with_reconnect("https://nexushost.cloud/login", reconnect_time=5)
+    wait_for_login_form(sb, "debug_login_fail.png", timeout=30)
 
-    sb.type('input[type="email"], input[name*="email" i]', email)
-    sb.type('input[type="password"]', password)
+    sb.type(EMAIL_SELECTOR, email)
+    sb.type(PASSWORD_SELECTOR, password)
 
-    sb.click('//button[contains(., "Acessar Plataforma")]', by="xpath")
+    sb.click('//button[contains(., "Acessar Plataforma") or @type="submit"]', by="xpath")
     print("[INFO] 已点击登录，等待跳转...", flush=True)
 
-    for _ in range(20):
+    for _ in range(25):
         if "/login" not in sb.get_current_url():
             break
         time.sleep(1)
     else:
+        sb.save_screenshot("debug_login_timeout.png")
         raise RuntimeError("登录超时或失败，仍停留在登录页面")
 
     print("[INFO] 登录成功，正在进入钻石任务页面...", flush=True)
