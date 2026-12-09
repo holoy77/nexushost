@@ -126,8 +126,9 @@ def click_button_by_text(sb, xpath: str, text_match: str):
     sb.execute_script(
         f"""
         (() => {{
-            const btns = Array.from(document.querySelectorAll('button'));
-            const target = btns.find(b => b.innerText && b.innerText.includes({json.dumps(text_match)}));
+            const kw = {json.dumps(text_match.lower())};
+            const els = Array.from(document.querySelectorAll('button, a'));
+            const target = els.find(el => el.innerText && el.innerText.toLowerCase().includes(kw));
             if (target && !target.disabled) {{
                 target.scrollIntoView({{block: 'center'}});
                 target.click();
@@ -191,7 +192,13 @@ def is_ad_playing(sb) -> bool:
 def wait_for_login_form(sb, screenshot_name: str, timeout: int = 30):
     deadline = time.time() + timeout
     captcha_tried = False
-    tab_tried = False
+    email_entry_clicks = 0
+
+    email_entry_xpaths = [
+        '//*[self::button or self::a][contains(translate(., "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"), "login com e-mail")]',
+        '//*[self::button or self::a][contains(translate(., "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"), "entrar com e-mail")]',
+        '//button[normalize-space()="Entrar"]',
+    ]
 
     while time.time() < deadline:
         if sb.is_element_visible(PASSWORD_SELECTOR):
@@ -210,17 +217,14 @@ def wait_for_login_form(sb, screenshot_name: str, timeout: int = 30):
             time.sleep(5)
             continue
 
-        if not tab_tried:
-            for xpath in [
-                '//button[contains(., "Entrar")]',
-                '//button[contains(., "E-mail")]',
-                '//button[contains(., "Email")]',
-            ]:
+        if email_entry_clicks < 2:
+            for xpath in email_entry_xpaths:
                 try:
                     if sb.is_element_visible(xpath, by="xpath") and not sb.is_element_visible(PASSWORD_SELECTOR):
-                        sb.click(xpath, by="xpath")
-                        tab_tried = True
-                        time.sleep(1.5)
+                        print("[INFO] 检测到邮箱登录入口，正在点击展开...", flush=True)
+                        click_button_by_text(sb, xpath, "login com e-mail")
+                        email_entry_clicks += 1
+                        time.sleep(2)
                         break
                 except Exception:
                     continue
@@ -250,7 +254,8 @@ def login_and_open_coins(sb, email: str, password: str):
     sb.type(EMAIL_SELECTOR, email)
     sb.type(PASSWORD_SELECTOR, password)
 
-    sb.click('//button[contains(., "Acessar Plataforma") or @type="submit"]', by="xpath")
+    submit_xpath = '//button[@type="submit" or contains(., "Acessar Plataforma") or contains(., "Entrar") or contains(., "Fazer login")]'
+    click_button_by_text(sb, submit_xpath, "entrar")
     print("[INFO] 已点击登录，等待跳转...", flush=True)
 
     for _ in range(25):
